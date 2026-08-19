@@ -169,3 +169,31 @@ class TestPreviewLimit:
     def test_invalid_preview_limit(self):
         with pytest.raises(ValueError):
             SchemaExplorer(make_schema(), preview_limit=0)
+
+
+class TestUnknownNamesSuggestTheNearestReal:
+    """"Can I filter on tumor_grade?" got an answer about there being no table
+    called "tumor", never saying the field does not exist and never mentioning
+    histology_grade, which does. The text is all the model relays, so the
+    suggestion has to live there.
+    """
+
+    def test_an_unknown_field_points_at_the_closest_one(self):
+        r = explorer().describe_field("tumor_classificaton")   # one letter short
+
+        assert r.kind == "error"
+        assert "no filterable field named" in r.text
+        assert "did you mean" in r.text.lower()
+        assert "tumor_classification" in r.text
+
+    def test_an_unknown_path_points_at_the_closest_table(self):
+        r = explorer().list_fields("tumor_assessment")
+
+        assert r.kind == "error"
+        assert "tumor_assessments" in r.text
+
+    def test_nothing_close_enough_stays_quiet(self):
+        r = explorer().describe_field("zzzzzzzz")
+
+        assert r.kind == "error"
+        assert "did you mean" not in r.text.lower()

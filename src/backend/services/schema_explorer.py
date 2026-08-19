@@ -2,14 +2,54 @@
 
 from __future__ import annotations
 
+import difflib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Optional, Union
+from typing import Iterable, Optional, Sequence, Tuple, Union
 
 from services.schema_loader import FieldSpec, SchemaIndex
 
 
 DEFAULT_PREVIEW_LIMIT = 40
+
+# How alike a name has to be before suggesting it. Loose enough for a dropped
+# letter or a wrong prefix, tight enough that an unrelated word suggests nothing.
+_SUGGESTION_CUTOFF = 0.7
+_MAX_SUGGESTIONS = 3
+
+
+def _close_names(name: str, vocabulary: Sequence[str]) -> Tuple[str, ...]:
+    """Real names close enough to `name` to be worth offering.
+
+    Spelling alone is not enough here. These names are compounds, and the part
+    that carries the meaning is often not the part that makes them look alike:
+    "tumor_grade" scores well against "tumor_state" on shared characters, while
+    the field actually being asked for is "histology_grade". So names sharing a
+    whole word rank alongside the near-spellings.
+    """
+    names = list(vocabulary)
+    ranked = list(
+        difflib.get_close_matches(
+            name, names, n=_MAX_SUGGESTIONS, cutoff=_SUGGESTION_CUTOFF
+        )
+    )
+
+    words = [w for w in name.lower().split("_") if len(w) >= 4]
+    wanted, head = set(words), (words[-1] if words else None)
+    if wanted:
+        def score(candidate: str) -> int:
+            parts = candidate.lower().split("_")
+            # The last word is the head noun -- "grade" in histology_grade -- so
+            # sharing it says more than sharing a modifier like "tumor".
+            return len(wanted & set(parts)) + (2 if head and parts[-1] == head else 0)
+
+        shared = [(score(c), c) for c in names if c not in ranked]
+        for overlap, candidate in sorted(shared, key=lambda p: (-p[0], p[1])):
+            if overlap:
+                ranked.append(candidate)
+
+    return tuple(ranked[:_MAX_SUGGESTIONS])
+
 
 LIST_FIELDS = "list_fields"
 VALUES = "values"
@@ -66,7 +106,7 @@ class SchemaExplorer:
             if not path:
                 return self._error("empty_path", "path must not be empty")
             if path not in set(self.schema.all_paths()):
-                return self._error("unknown_path", f"no filterable table named {path!r}")
+                return self._error("unknown_path", f"no filterable table named {path!r}", near=path)
             specs = sorted(self.schema.fields_under_path(path), key=lambda s: s.name)
             where = path
         else:
@@ -187,7 +227,7 @@ class SchemaExplorer:
         field = field.strip()
         specs = self.schema.get_fields(field)
         if not specs:
-            return [], self._error("unknown_field", f"no filterable field named {field!r}")
+            return [], self._error("unknown_field", f"no filterable field named {field!r}", near=field)
         if path is not None:
             path = path.strip()
             if not path:
@@ -237,9 +277,27 @@ class SchemaExplorer:
         return {"enum_preview": shown, "enum_total": len(vals),
                 "enum_more_count": max(0, len(vals) - len(shown))}
 
-    def _error(self, code: str, message: str, **extra) -> ExploreResult:
+    def _error(
+        self,
+        code: str,
+        message: str,
+        *,
+        near: Optional[str] = None,
+        **extra,
+    ) -> ExploreResult:
         paths = sorted(self.schema.all_paths())
         fields = sorted({s.name for s in self.schema.all_fields()})
+
+        # `text` is all the model relays, so a near miss has to be named there.
+        # Asked whether it could filter on tumor_grade, the assistant said only
+        # that no table called "tumor" existed -- never that the field does not
+        # exist, and never mentioning histology_grade, which does.
+        vocabulary = paths if code == "unknown_path" else fields
+        suggestions = _close_names(near, vocabulary) if near else ()
+        text = message
+        if suggestions:
+            text = f"{message}; did you mean {', '.join(suggestions)}?"
+
         data = {
             "code": code,
             "message": message,
@@ -248,5 +306,7 @@ class SchemaExplorer:
             "available_fields": fields[: self.preview_limit],
             "available_fields_total": len(fields),
         }
+        if suggestions:
+            data["suggestions"] = list(suggestions)
         data.update(extra)
-        return ExploreResult(kind="error", text=message, data=data)
+        return ExploreResult(kind="error", text=text, data=data)

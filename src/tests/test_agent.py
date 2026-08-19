@@ -152,8 +152,8 @@ class FakeAnalyzer:
         self.summarize_calls = []
         self.compare_calls = []
 
-    def summarize(self, wire, *, label):
-        self.summarize_calls.append({"wire": wire, "label": label})
+    def summarize(self, wire, *, label, fields=None):
+        self.summarize_calls.append({"wire": wire, "label": label, "fields": fields})
         self._summary.label = label
         return self._summary
 
@@ -412,7 +412,9 @@ class TestCohortAnalysisTools:
         assert [s.tool for s in res.steps] == ["build_query", "summarize_cohort"]
         assert "Total subjects: 12" in res.steps[1].result["text"]
         assert res.steps[1].result["warnings"] == ["dropped unknown field"]
-        assert analyzer.summarize_calls == [{"wire": wire, "label": "current cohort"}]
+        assert analyzer.summarize_calls == [
+            {"wire": wire, "label": "current cohort", "fields": None}
+        ]
 
     def test_summarize_before_build_errors(self):
         chat = ScriptedChat(
@@ -652,3 +654,138 @@ class TestAnswerFromDocs:
         res = agent.chat("s1", "what is PCDC?")
 
         assert "not available" in res.steps[0].result["error"]
+# --- the paraphrase guard ----------------------------------------------------
+class FakeNormalizer:
+    """Recognises a fixed vocabulary, the way TermNormalizer matches enum values."""
+
+    def __init__(self, vocabulary):
+        self._vocab = list(vocabulary)
+
+    def normalize(self, text):
+        found = [v for v in self._vocab if v.lower() in (text or "").lower()]
+        return SimpleNamespace(
+            terms=[SimpleNamespace(value=v) for v in found], ranges=[]
+        )
+
+
+def sm_with_vocabulary(*turns, vocabulary=("INRG", "INSTRuCT", "NODAL", "Male")):
+    sm = FakeSessionManager(*turns)
+    sm.qb.generator = SimpleNamespace(normalizer=FakeNormalizer(vocabulary))
+    return sm
+
+
+class TestParaphraseDoesNotDropUserConditions:
+    """The model rewrites the message before passing it to build_query.
+
+    It dropped "INSTRuCT" from "INSTRuCT subjects who were under 5 years old at
+    tumor assessment", so the filter carried only the age bound and counted
+    26,801 against a consortium of 10,311 -- a wrong cohort with nothing said.
+    """
+
+    def test_a_dropped_value_restores_the_users_wording(self):
+        sm = sm_with_vocabulary(("new", build_obj()))
+        chat = ScriptedChat(
+            tool_call("c1", "build_query",
+                      {"query": "subjects who were under 5 years old at tumor assessment"}),
+            text_reply("Built."),
+        )
+        agent = CohortAgent(sm, chat_fn=chat)
+        original = "INSTRuCT subjects who were under 5 years old at tumor assessment"
+
+        agent.chat("s1", original)
+
+        assert sm.turn_calls == [("s1", original)], "the paraphrase was used, losing INSTRuCT"
+
+    def test_a_value_belonging_to_a_later_request_is_not_pulled_in(self):
+        """"Build a cohort of INRG male subjects, then compare it with NODAL" is
+        two requests. The model is right to send only the first to build_query,
+        so NODAL must not be dragged into the cohort -- but the user should be
+        told it was left out of this filter."""
+        sm = sm_with_vocabulary(("new", build_obj()))
+        chat = ScriptedChat(
+            tool_call("c1", "build_query", {"query": "INRG male subjects"}),
+            text_reply("Built."),
+        )
+        agent = CohortAgent(sm, chat_fn=chat)
+
+        res = agent.chat("s1", "Build a cohort of INRG male subjects, then compare it with NODAL")
+
+        assert sm.turn_calls == [("s1", "INRG male subjects")]
+        assert any("NODAL" in w for w in res.steps[0].result["warnings"])
+
+    def test_an_intact_paraphrase_is_left_alone(self):
+        sm = sm_with_vocabulary(("new", build_obj()))
+        chat = ScriptedChat(
+            tool_call("c1", "build_query", {"query": "INRG male subjects please"}),
+            text_reply("Built."),
+        )
+        agent = CohortAgent(sm, chat_fn=chat)
+
+        agent.chat("s1", "INRG male subjects")
+
+        assert sm.turn_calls == [("s1", "INRG male subjects please")]
+
+    def test_it_survives_a_session_manager_without_a_normalizer(self):
+        """Older fakes and any caller wiring their own builder must keep working."""
+        sm = FakeSessionManager(("new", build_obj()))
+        chat = ScriptedChat(
+            tool_call("c1", "build_query", {"query": "males"}), text_reply("ok"))
+        agent = CohortAgent(sm, chat_fn=chat)
+
+        agent.chat("s1", "INSTRuCT males")
+
+        assert sm.turn_calls == [("s1", "males")]
+
+
+class TestSummarizeReportsWhatItCannotBreakDownBy:
+    """Asked to "break this cohort down by tumor site", the assistant returned a
+    race and ethnicity breakdown nobody asked for and then offered to do tumor
+    site next -- implying it could. Nested-field histograms are outside the
+    analyzer's version 1, and with no way to pass the requested dimension in, the
+    model had nothing to go on.
+    """
+
+    def test_the_requested_dimension_reaches_the_analyzer(self):
+        analyzer = FakeAnalyzer()
+        sm = FakeSessionManager(("new", build_obj(wire={"IN": {"sex": ["Male"]}})))
+        chat = ScriptedChat(
+            tool_call("c1", "build_query", {"query": "males"}),
+            tool_call("c2", "summarize_cohort", {"fields": ["tumor_site"]}),
+            text_reply("Tumor site is not available."),
+        )
+        agent = CohortAgent(sm, cohort_analyzer=analyzer, chat_fn=chat)
+
+        agent.chat("s1", "males, broken down by tumor site")
+
+        assert analyzer.summarize_calls[-1]["fields"] == ["tumor_site"]
+
+    def test_no_requested_dimension_keeps_the_default_summary(self):
+        analyzer = FakeAnalyzer()
+        sm = FakeSessionManager(("new", build_obj(wire={"IN": {"sex": ["Male"]}})))
+        chat = ScriptedChat(
+            tool_call("c1", "build_query", {"query": "males"}),
+            tool_call("c2", "summarize_cohort", {}),
+            text_reply("Here it is."),
+        )
+        agent = CohortAgent(sm, cohort_analyzer=analyzer, chat_fn=chat)
+
+        agent.chat("s1", "males")
+
+        assert analyzer.summarize_calls[-1]["fields"] is None
+
+    def test_an_unsupported_dimension_is_surfaced_as_a_warning(self):
+        """CohortAnalyzer already drops fields outside its allowlist and says so;
+        this only has to carry that back to the model."""
+        analyzer = FakeAnalyzer(
+            summary=summary_obj(warnings=["dropped unknown field(s): tumor_site"]))
+        sm = FakeSessionManager(("new", build_obj(wire={"IN": {"sex": ["Male"]}})))
+        chat = ScriptedChat(
+            tool_call("c1", "build_query", {"query": "males"}),
+            tool_call("c2", "summarize_cohort", {"fields": ["tumor_site"]}),
+            text_reply("Tumor site is not available."),
+        )
+        agent = CohortAgent(sm, cohort_analyzer=analyzer, chat_fn=chat)
+
+        res = agent.chat("s1", "males, by tumor site")
+
+        assert any("tumor_site" in w for w in res.steps[-1].result["warnings"])

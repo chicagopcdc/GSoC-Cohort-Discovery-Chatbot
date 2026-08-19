@@ -108,6 +108,88 @@ def _nested_parts(clause: dict):
     return None
 
 
+_NUMERIC_OPS = ("GTE", "LTE", "GT", "LT")
+
+
+def _resolved_bounds(nq) -> set:
+    """(field, value) pairs the numeric resolver actually produced."""
+    bounds: set = set()
+    for r in getattr(nq, "ranges", None) or ():
+        field = getattr(r, "field", None)
+        if field is None:
+            continue
+        try:
+            bounds.add((field, float(getattr(r, "value"))))
+        except (TypeError, ValueError):
+            continue
+    return bounds
+
+
+def _numeric_clause(clause: dict):
+    """(operator, field, value) if this clause is a numeric bound, else None."""
+    for operator in _NUMERIC_OPS:
+        payload = clause.get(operator)
+        if isinstance(payload, dict) and len(payload) == 1:
+            field, value = next(iter(payload.items()))
+            if isinstance(field, str) and isinstance(value, (int, float)):
+                return operator, field, float(value)
+    return None
+
+
+def _drop_invented_numeric_bounds(wire: dict, nq) -> Tuple[Optional[dict], Tuple[str, ...]]:
+    """Strip numeric bounds the resolver never produced.
+
+    Units and routing are settled deterministically upstream, so the model's job
+    with a number is to place it, not to choose it. Asked to "show me the young
+    patients" -- where the resolver found no number at all -- it wrote
+    age_at_tumor_assessment >= 0: a bound that excludes nobody, which then
+    persisted into the session for the next edit to build on.
+
+    Enum values are deliberately left alone. Mapping "neuroblastoma" onto
+    "Neuroblastoma (Schwannian Stroma-Poor)" is exactly what the model is for,
+    and that wording carries no resolver output to check against.
+
+    Returns the surviving filter (None if nothing is left) and a label per
+    dropped bound.
+    """
+    allowed = _resolved_bounds(nq)
+    dropped: List[str] = []
+
+    def prune(clause):
+        if not isinstance(clause, dict):
+            return clause
+
+        numeric = _numeric_clause(clause)
+        if numeric is not None:
+            operator, field, value = numeric
+            if (field, value) in allowed:
+                return clause
+            shown = int(value) if float(value).is_integer() else value
+            dropped.append(f"{field} {operator} {shown}")
+            return None
+
+        for operator in ("AND", "OR"):
+            children = clause.get(operator)
+            if isinstance(children, list):
+                kept = [c for c in (prune(child) for child in children) if c is not None]
+                return {operator: kept} if kept else None
+
+        nested = clause.get("nested")
+        if isinstance(nested, dict):
+            for operator in ("AND", "OR"):
+                children = nested.get(operator)
+                if isinstance(children, list):
+                    kept = [c for c in (prune(child) for child in children) if c is not None]
+                    if not kept:
+                        return None
+                    body = {k: v for k, v in nested.items() if k not in ("AND", "OR")}
+                    body[operator] = kept
+                    return {"nested": body}
+        return clause
+
+    return prune(deepcopy(wire)), tuple(dropped)
+
+
 def _merge_updated_filter(current_filter: dict, addition: dict) -> dict:
     """Keep prior constraints while applying a non-removal edit.
 
@@ -644,6 +726,31 @@ class FilterGenerator:
             wire = rewritten.wire
             semantic_intent = rewritten.intent
             semantic_warnings = list(parsed.ambiguity) + list(rewritten.warnings)
+
+            # Numbers come from the resolver, never from the model. Dropping an
+            # invented bound here keeps a vacuous condition out of the session,
+            # where a later edit would build on top of it.
+            wire, invented = _drop_invented_numeric_bounds(wire, nq)
+            if invented:
+                semantic_warnings.append(
+                    "dropped numeric condition(s) with no stated value: "
+                    + ", ".join(invented)
+                )
+            if wire is None:
+                return self._result(
+                    None,
+                    ValidationResult([ValidationIssue(
+                        "no_stated_constraint",
+                        "the request gave nothing to filter on; ask for the specific "
+                        "values or range wanted",
+                    )]),
+                    attempt,
+                    raw_outputs,
+                    run,
+                    dropped,
+                    semantic_intent=semantic_intent,
+                    semantic_warnings=semantic_warnings,
+                )
 
             # A modification updates only the conditions it mentions. Removal
             # requests are left to the model because omission is their intent.

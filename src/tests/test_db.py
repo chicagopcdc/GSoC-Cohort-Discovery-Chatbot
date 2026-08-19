@@ -1,9 +1,20 @@
 import asyncio
-import asyncpg
 import os
+
+import pytest
 from dotenv import load_dotenv
 
 load_dotenv()
+
+try:
+    import asyncpg
+except ImportError as e:
+    pytest.skip(f"asyncpg is unavailable ({e})", allow_module_level=True)
+if not os.getenv("DATABASE_URL"):
+    pytest.skip("DATABASE_URL is not set; no database to connect to",
+                allow_module_level=True)
+
+pytestmark = pytest.mark.asyncio
 
 async def test_connection():
     try:

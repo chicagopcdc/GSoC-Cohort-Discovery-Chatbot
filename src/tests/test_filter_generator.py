@@ -15,7 +15,10 @@ _SERVICES = _find_upwards("backend/services")
 if str(_SERVICES.parent) not in sys.path:
     sys.path.insert(0, str(_SERVICES.parent))
 
+from types import SimpleNamespace
+
 from services.filter_generator import _is_removal_edit, _merge_updated_filter
+from services.filter_generator import _drop_invented_numeric_bounds
 
 
 def test_without_constraint_is_not_treated_as_filter_removal():
@@ -99,3 +102,84 @@ def test_updated_filter_replaces_an_existing_condition_for_the_same_field():
             {"IN": {"sex": ["Male"]}},
         ]
     }
+
+
+def _nq(*ranges):
+    """A normalized query carrying only the resolver's numeric ranges."""
+    return SimpleNamespace(ranges=[
+        SimpleNamespace(field=f, value=v, op=op, path=None) for f, v, op in ranges
+    ])
+
+
+class TestInventedNumericBoundsAreDropped:
+    """Numeric constraints are resolved deterministically upstream, units and
+    all, so the model places them rather than inventing them.
+
+    Asked to "show me the young patients" -- where the resolver found no number
+    at all -- it wrote age_at_tumor_assessment >= 0, a bound that excludes nobody
+    and then persisted into the session for the next edit to build on.
+    """
+
+    def test_a_bound_the_resolver_never_produced_is_removed(self):
+        wire = {"nested": {"path": "tumor_assessments", "AND": [
+            {"GTE": {"age_at_tumor_assessment": 0}},
+        ]}}
+
+        cleaned, dropped = _drop_invented_numeric_bounds(wire, _nq())
+
+        assert cleaned is None
+        assert dropped == ("age_at_tumor_assessment GTE 0",)
+
+    def test_a_resolved_bound_survives(self):
+        wire = {"AND": [
+            {"IN": {"consortium": ["INSTRuCT"]}},
+            {"nested": {"path": "tumor_assessments", "AND": [
+                {"LT": {"age_at_tumor_assessment": 1827}},
+            ]}},
+        ]}
+
+        cleaned, dropped = _drop_invented_numeric_bounds(
+            wire, _nq(("age_at_tumor_assessment", 1827, "lt")))
+
+        assert cleaned == wire
+        assert dropped == ()
+
+    def test_only_the_invented_half_of_a_range_goes(self):
+        """The resolver gave one bound; the model added an open lower bound."""
+        wire = {"nested": {"path": "tumor_assessments", "AND": [
+            {"GTE": {"age_at_tumor_assessment": 0}},
+            {"LT": {"age_at_tumor_assessment": 1827}},
+        ]}}
+
+        cleaned, dropped = _drop_invented_numeric_bounds(
+            wire, _nq(("age_at_tumor_assessment", 1827, "lt")))
+
+        assert cleaned == {"nested": {"path": "tumor_assessments", "AND": [
+            {"LT": {"age_at_tumor_assessment": 1827}},
+        ]}}
+        assert dropped == ("age_at_tumor_assessment GTE 0",)
+
+    def test_enum_conditions_are_never_touched(self):
+        """Mapping wording onto a schema value is the model's job, unlike numbers."""
+        wire = {"AND": [
+            {"IN": {"consortium": ["INRG"]}},
+            {"nested": {"path": "histologies", "AND": [
+                {"IN": {"histology": ["Neuroblastoma (Schwannian Stroma-Poor)"]}},
+            ]}},
+        ]}
+
+        cleaned, dropped = _drop_invented_numeric_bounds(wire, _nq())
+
+        assert cleaned == wire
+        assert dropped == ()
+
+    def test_surviving_siblings_keep_the_cohort(self):
+        wire = {"AND": [
+            {"IN": {"sex": ["Male"]}},
+            {"GTE": {"age_at_censor_status": 0}},
+        ]}
+
+        cleaned, dropped = _drop_invented_numeric_bounds(wire, _nq())
+
+        assert cleaned == {"AND": [{"IN": {"sex": ["Male"]}}]}
+        assert dropped == ("age_at_censor_status GTE 0",)
