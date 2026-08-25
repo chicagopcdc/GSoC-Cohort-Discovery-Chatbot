@@ -27,10 +27,8 @@ def _fake_key(monkeypatch):
     monkeypatch.delenv("OPENAI_MAX_RETRIES", raising=False)
 
 
-def test_a_call_cannot_hang_past_the_default_timeout():
-    """The SDK default is a 600s read timeout, and a half-open connection can
-    outlast even that. /v2/chat is served from a bounded worker pool, so hung
-    calls take the whole service down rather than failing one request."""
+def test_client_uses_the_default_per_attempt_timeout():
+    """Each SDK attempt is bounded; retries and agent steps have separate budgets."""
     client = build_openai_client()
 
     assert client.timeout == DEFAULT_TIMEOUT
@@ -59,3 +57,15 @@ def test_an_unusable_timeout_falls_back_instead_of_failing_startup(monkeypatch, 
 
 def test_callers_can_still_override():
     assert build_openai_client(timeout=5.0).timeout == 5.0
+
+
+def test_filter_generator_uses_the_bounded_client(monkeypatch):
+    from services import openai_client
+    from services.filter_generator import FilterGenerator
+
+    sentinel = object()
+    monkeypatch.setattr(openai_client, "build_openai_client", lambda: sentinel)
+    generator = FilterGenerator.__new__(FilterGenerator)
+    generator._client = None
+
+    assert generator._get_client() is sentinel

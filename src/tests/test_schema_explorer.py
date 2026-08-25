@@ -172,7 +172,7 @@ class TestPreviewLimit:
 
 
 class TestUnknownNamesSuggestTheNearestReal:
-    """"Can I filter on tumor_grade?" got an answer about there being no table
+    """Can I filter on tumor_grade?" got an answer about there being no table
     called "tumor", never saying the field does not exist and never mentioning
     histology_grade, which does. The text is all the model relays, so the
     suggestion has to live there.

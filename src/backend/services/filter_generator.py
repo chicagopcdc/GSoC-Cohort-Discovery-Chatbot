@@ -111,17 +111,24 @@ def _nested_parts(clause: dict):
 _NUMERIC_OPS = ("GTE", "LTE", "GT", "LT")
 
 
-def _resolved_bounds(nq) -> set:
-    """(field, value) pairs the numeric resolver actually produced."""
-    bounds: set = set()
+def _resolved_bounds(nq) -> dict:
+    """(path, field, value) -> operators the numeric resolver produced.
+
+    A set per key because one number can legitimately carry two bounds; that is
+    the one case where a mismatched operator cannot be restored unambiguously.
+    """
+    bounds: dict = {}
     for r in getattr(nq, "ranges", None) or ():
+        operator = str(getattr(r, "op", "")).upper()
         field = getattr(r, "field", None)
-        if field is None:
+        path = getattr(r, "path", None)
+        if operator not in _NUMERIC_OPS or field is None:
             continue
         try:
-            bounds.add((field, float(getattr(r, "value"))))
+            key = (path, field, float(getattr(r, "value")))
         except (TypeError, ValueError):
             continue
+        bounds.setdefault(key, set()).add(operator)
     return bounds
 
 
@@ -136,50 +143,86 @@ def _numeric_clause(clause: dict):
     return None
 
 
-def _drop_invented_numeric_bounds(wire: dict, nq) -> Tuple[Optional[dict], Tuple[str, ...]]:
-    """Strip numeric bounds the resolver never produced.
+def _enforce_resolved_numeric_bounds(
+    wire: dict, nq
+) -> Tuple[Optional[dict], Tuple[str, ...], Tuple[str, ...], Tuple[str, ...]]:
+    """Hold numeric bounds to what the resolver produced.
 
-    Units and routing are settled deterministically upstream, so the model's job
-    with a number is to place it, not to choose it. Asked to "show me the young
-    patients" -- where the resolver found no number at all -- it wrote
-    age_at_tumor_assessment >= 0: a bound that excludes nobody, which then
-    persisted into the session for the next edit to build on.
+    Field, converted value and operator are all settled deterministically
+    upstream, so the model's job with a number is to place it, not to choose it.
+    Two things follow from that, and they are not the same thing:
+
+    A bound the resolver never produced is invented and goes. Asked to "show me
+    the young patients", where the resolver found no number at all, the model
+    wrote age_at_tumor_assessment >= 0 -- excluding nobody, and persisting into
+    the session for the next edit to build on.
+
+    A bound whose number the resolver did produce is kept, with the resolver's
+    operator restored. GT and GTE differ by exactly the boundary subject, so the
+    model may not pick between them; but discarding the clause over that
+    disagreement threw away a correct constraint and returned the whole
+    consortium, which is the larger error. Restoring the operator keeps the
+    resolver authoritative without letting the model's slip decide whether the
+    condition exists at all.
 
     Enum values are deliberately left alone. Mapping "neuroblastoma" onto
     "Neuroblastoma (Schwannian Stroma-Poor)" is exactly what the model is for,
     and that wording carries no resolver output to check against.
 
-    Returns the surviving filter (None if nothing is left) and a label per
-    dropped bound.
+    Returns the surviving filter (None if nothing is left), labels for dropped
+    and corrected bounds, and any resolver bounds the model omitted or misplaced.
     """
-    allowed = _resolved_bounds(nq)
+    resolved = _resolved_bounds(nq)
     dropped: List[str] = []
+    corrected: List[str] = []
+    represented: set = set()
 
-    def prune(clause):
+    def shown(value: float):
+        return int(value) if float(value).is_integer() else value
+
+    def prune(clause, path=None):
         if not isinstance(clause, dict):
             return clause
 
         numeric = _numeric_clause(clause)
         if numeric is not None:
             operator, field, value = numeric
-            if (field, value) in allowed:
+            key = (path, field, value)
+            operators = resolved.get(key)
+            if operators and operator in operators:
+                represented.add((*key, operator))
                 return clause
-            shown = int(value) if float(value).is_integer() else value
-            dropped.append(f"{field} {operator} {shown}")
+            # One number carrying two bounds gives nothing single to restore, so
+            # that clause is treated as unresolved rather than guessed at.
+            if operators and len(operators) == 1:
+                intended = next(iter(operators))
+                represented.add((*key, intended))
+                corrected.append(
+                    f"{field} {operator} {shown(value)} -> {intended} {shown(value)}"
+                )
+                return {intended: {field: value}}
+            dropped.append(f"{field} {operator} {shown(value)}")
             return None
 
         for operator in ("AND", "OR"):
             children = clause.get(operator)
             if isinstance(children, list):
-                kept = [c for c in (prune(child) for child in children) if c is not None]
+                kept = [
+                    c for c in (prune(child, path) for child in children)
+                    if c is not None
+                ]
                 return {operator: kept} if kept else None
 
         nested = clause.get("nested")
         if isinstance(nested, dict):
+            nested_path = nested.get("path")
             for operator in ("AND", "OR"):
                 children = nested.get(operator)
                 if isinstance(children, list):
-                    kept = [c for c in (prune(child) for child in children) if c is not None]
+                    kept = [
+                        c for c in (prune(child, nested_path) for child in children)
+                        if c is not None
+                    ]
                     if not kept:
                         return None
                     body = {k: v for k, v in nested.items() if k not in ("AND", "OR")}
@@ -187,7 +230,26 @@ def _drop_invented_numeric_bounds(wire: dict, nq) -> Tuple[Optional[dict], Tuple
                     return {"nested": body}
         return clause
 
-    return prune(deepcopy(wire)), tuple(dropped)
+    cleaned = prune(deepcopy(wire))
+    expected = {
+        (*key, operator)
+        for key, operators in resolved.items()
+        for operator in operators
+    }
+
+    def expected_label(bound) -> str:
+        path, field, value, operator = bound
+        where = f" under {path}" if path else " at subject level"
+        return f"{field} {operator} {shown(value)}{where}"
+
+    missing = tuple(
+        expected_label(bound)
+        for bound in sorted(
+            expected - represented,
+            key=lambda b: (b[0] or "", b[1], b[2], b[3]),
+        )
+    )
+    return cleaned, tuple(dropped), tuple(corrected), missing
 
 
 def _merge_updated_filter(current_filter: dict, addition: dict) -> dict:
@@ -727,15 +789,34 @@ class FilterGenerator:
             semantic_intent = rewritten.intent
             semantic_warnings = list(parsed.ambiguity) + list(rewritten.warnings)
 
-            # Numbers come from the resolver, never from the model. Dropping an
-            # invented bound here keeps a vacuous condition out of the session,
-            # where a later edit would build on top of it.
-            wire, invented = _drop_invented_numeric_bounds(wire, nq)
+            # Numbers come from the resolver, never from the model: an invented
+            # bound is dropped so a vacuous condition cannot reach the session,
+            # and a bound whose number the resolver did produce keeps that
+            # resolver's operator. The two are reported separately because a
+            # restored boundary and a fabricated condition are not the same
+            # thing to anyone reading the warnings.
+            wire, invented, corrected, missing = _enforce_resolved_numeric_bounds(
+                wire, nq
+            )
             if invented:
                 semantic_warnings.append(
-                    "dropped numeric condition(s) with no stated value: "
+                    "dropped numeric condition(s) not aligned with the normalized request: "
                     + ", ".join(invented)
                 )
+            if corrected:
+                semantic_warnings.append(
+                    "restored the resolved operator on numeric condition(s): "
+                    + ", ".join(corrected)
+                )
+            if missing:
+                last_result = ValidationResult([ValidationIssue(
+                    "missing_resolved_numeric_bound",
+                    "the filter omitted or misplaced resolved numeric condition(s): "
+                    + ", ".join(missing)
+                    + "; include each with exactly that operator, field, value, and path",
+                )])
+                messages += self._repair_turn(text, last_result)
+                continue
             if wire is None:
                 return self._result(
                     None,
@@ -971,8 +1052,8 @@ class FilterGenerator:
     def _get_client(self):
         """Create the OpenAI client when it is first needed."""
         if self._client is None:
-            from openai import OpenAI
+            from services.openai_client import build_openai_client
 
-            self._client = OpenAI()
+            self._client = build_openai_client()
 
         return self._client

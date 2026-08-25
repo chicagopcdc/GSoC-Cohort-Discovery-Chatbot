@@ -16,7 +16,9 @@ if not os.getenv("DATABASE_URL"):
 
 pytestmark = pytest.mark.asyncio
 
+
 async def test_connection():
+    conn = None
     try:
         # Test connection
         conn = await asyncpg.connect(os.getenv("DATABASE_URL"))
@@ -51,10 +53,12 @@ async def test_connection():
         for col in columns:
             print(f"  - {col['column_name']}: {col['data_type']} (nullable: {col['is_nullable']})")
         
-        await conn.close()
-        
     except Exception as e:
         print(f"❌ Error: {e}")
+        raise
+    finally:
+        if conn is not None and not conn.is_closed():
+            await conn.close()
 
 if __name__ == "__main__":
     asyncio.run(test_connection())

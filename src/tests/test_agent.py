@@ -697,7 +697,7 @@ class TestParaphraseDoesNotDropUserConditions:
         assert sm.turn_calls == [("s1", original)], "the paraphrase was used, losing INSTRuCT"
 
     def test_a_value_belonging_to_a_later_request_is_not_pulled_in(self):
-        """"Build a cohort of INRG male subjects, then compare it with NODAL" is
+        """Build a cohort of INRG male subjects, then compare it with NODAL" is
         two requests. The model is right to send only the first to build_query,
         so NODAL must not be dragged into the cohort -- but the user should be
         told it was left out of this filter."""
