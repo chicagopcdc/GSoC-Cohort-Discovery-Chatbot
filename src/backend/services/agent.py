@@ -18,9 +18,14 @@ import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
-from services.cohort_analyzer import CohortAnalyzer, format_comparison, format_summary
+from services.cohort_analyzer import (
+    DEFAULT_SUMMARY_FIELDS,
+    CohortAnalyzer,
+    format_comparison,
+    format_summary,
+)
 from services.guppy_client import DEFAULT_PCDC_GUPPY_ENDPOINT
 from services.schema_explorer import SchemaExplorer, QUERY_TYPES
 from services.session_manager import SessionManager
@@ -51,7 +56,9 @@ cancer data commons.
   explore_schema instead of building a filter.
 - To describe the make-up of the current cohort (its size and how it breaks down
   by sex, race, ethnicity, and consortium), call summarize_cohort. Only after a
-  successful build_query.
+  successful build_query. Those four are the only dimensions it covers: pass any
+  the user named as "fields", and if the result reports one as unavailable, say
+  so plainly rather than answering with a different breakdown.
 - To compare the current cohort with another one, call compare_cohort with a
   short description of the other cohort (e.g. "NODAL" or "females"); it is read
   as an edit of the current cohort. Only after a successful build_query.
@@ -69,6 +76,15 @@ question instead of calling a tool. Never invent counts or field names.
 
 _CURRENT_COHORT_COUNT_RE = re.compile(
     r"\b(?:how many|count|number of|cohort size)\b.*\b(?:current|this|the)\s+cohort\b",
+    re.IGNORECASE,
+)
+
+# Where one message stops describing a cohort and starts asking for something to
+# be done with it ("...male subjects, then compare it with NODAL"). Values named
+# after this point belong to the second request, not to the filter being built.
+_FOLLOW_ON_CUE_RE = re.compile(
+    r"\b(?:and\s+then|then|after\s+that|next|compare[sd]?|comparison|"
+    r"summari[sz]e[sd]?|break\s+(?:it\s+)?down)\b",
     re.IGNORECASE,
 )
 
@@ -112,7 +128,9 @@ _TOOLS: List[dict] = [
             "description": (
                 "Look up the filterable PCDC schema. Use for questions about which "
                 "fields or nested tables exist, what values a field allows, or which "
-                "field a value belongs to — not to build a filter."
+                "field a value belongs to — not to build a filter. For 'can I filter "
+                "on X?' use describe with field=X: it answers whether X exists and "
+                "names near misses, which listing tables does not."
             ),
             "parameters": {
                 "type": "object",
@@ -163,9 +181,24 @@ _TOOLS: List[dict] = [
             "name": "summarize_cohort",
             "description": (
                 "Summarize the current cohort: total subjects and the breakdown by "
-                "sex, race, ethnicity, and consortium. Call after a successful build_query."
+                "sex, race, ethnicity, and consortium. Call after a successful "
+                "build_query. If the user named the dimensions they want, pass them "
+                "as 'fields' — anything outside those four comes back reported as "
+                "unavailable, which is the honest answer to give."
             ),
-            "parameters": {"type": "object", "properties": {}},
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "fields": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": (
+                            "Dimensions the user asked to break the cohort down by. "
+                            "Omit for the standard summary."
+                        ),
+                    }
+                },
+            },
         },
     },
     {
@@ -390,26 +423,27 @@ class CohortAgent:
                 # The model can emit {"query": null} or a non-string; neither
                 # may leak through as the literal string "None".
                 query = args.get("query")
-                # The tool call can paraphrase away a leading cue such as
-                # "restrict". SessionManager uses that cue to distinguish an
-                # edit from a new cohort, so preserve the user's wording here.
-                is_modification = getattr(
-                    self.session_manager, "looks_like_modification", None
-                )
-                if original_message and (
-                    not isinstance(query, str)
-                    or (callable(is_modification) and is_modification(original_message))
-                ):
+                if not isinstance(query, str):
                     query = original_message
                 if not isinstance(query, str):
                     return {"error": "empty query"}
-                return self._build(session_id, query)
+                query, omitted = self._reconcile_query(query, original_message)
+                result = self._build(session_id, query)
+                if omitted and result.get("ok"):
+                    result.setdefault("warnings", []).append(
+                        f"{', '.join(omitted)} was mentioned in the request but is "
+                        "not part of this cohort filter"
+                    )
+                return result
             if name == "count_cohort":
                 return self._count(session_id)
             if name == "explore_schema":
                 return self._explore(args)
             if name == "summarize_cohort":
-                return self._summarize(session_id)
+                fields = args.get("fields")
+                if not isinstance(fields, list) or not fields:
+                    fields = None
+                return self._summarize(session_id, fields)
             if name == "compare_cohort":
                 comparison_query = args.get("comparison_query")
                 if not isinstance(comparison_query, str):
@@ -421,6 +455,72 @@ class CohortAgent:
         except Exception as e:  # noqa: BLE001
             # Tool errors come back as a result, not an exception, so the loop survives.
             return {"error": f"tool {name!r} failed: {type(e).__name__}: {e}"}
+
+    def _recognized_values(self, text: Optional[str]) -> Optional[set]:
+        """Schema values the normalizer finds in `text`, or None if it cannot say.
+
+        Deterministic and local -- no model call, no network -- so this is cheap
+        enough to run on every build.
+        """
+        builder = getattr(self.session_manager, "qb", None)
+        generator = getattr(builder, "generator", None)
+        normalizer = getattr(generator, "normalizer", None)
+        if normalizer is None or not text:
+            return None
+        try:
+            return {term.value for term in normalizer.normalize(text).terms}
+        except Exception:  # noqa: BLE001
+            # Recognition is a safeguard, not the job; never fail a build over it.
+            return None
+
+    def _reconcile_query(
+        self,
+        query: str,
+        original_message: Optional[str],
+    ) -> Tuple[str, Tuple[str, ...]]:
+        """Decide what build_query should actually receive.
+
+        The model rewrites the message before passing it on, and the rewrite can
+        lose a value the user named -- "INSTRuCT subjects who were under 5 years
+        old at tumor assessment" arrived as "subjects who were under 5 years old
+        at tumor assessment", giving a cohort of everyone with no warning.
+
+        Not every omission is a mistake: "build a cohort of INRG males, then
+        compare it with NODAL" is two requests, and NODAL belongs to the second.
+        So a lost value only counts when it was named before the message turns to
+        what should be done with the cohort. Returns the wording to build from
+        and the values deliberately left out, for the caller to surface.
+        """
+        if not original_message:
+            return query, ()
+
+        # An edit is recognised from the user's own phrasing ("restrict ...");
+        # a paraphrase can strip that cue, so the original always wins here.
+        is_modification = getattr(self.session_manager, "looks_like_modification", None)
+        if callable(is_modification) and is_modification(original_message):
+            return original_message, ()
+
+        original_values = self._recognized_values(original_message)
+        if original_values is None:
+            return query, ()
+        lost = original_values - (self._recognized_values(query) or set())
+        if not lost:
+            return query, ()
+
+        cue = _FOLLOW_ON_CUE_RE.search(original_message)
+        cue_at = cue.start() if cue else len(original_message)
+        lowered = original_message.lower()
+        # A value the normalizer canonicalised ("mets" -> "Metastatic") will not
+        # be found literally; treating that as part of the cohort keeps the
+        # safer branch, which is to rebuild from the user's own words.
+        for_this_cohort = {v for v in lost if lowered.find(v.lower()) < cue_at}
+        if not for_this_cohort:
+            return query, tuple(sorted(lost))
+
+        # Rebuild from the user's wording, stopping where the follow-on request
+        # begins so its values are not pulled into the filter.
+        restored = original_message[:cue_at].strip() or original_message
+        return restored, tuple(sorted(lost - for_this_cohort))
 
     def _build(self, session_id: str, query: str) -> dict:
         if not query.strip():
@@ -476,19 +576,28 @@ class CohortAgent:
         # structured data stays out of the prompt to keep context lean.
         return {"kind": result.kind, "text": result.text}
 
-    def _summarize(self, session_id: str) -> dict:
+    def _summarize(self, session_id: str, fields: Optional[List[str]] = None) -> dict:
         build = self._last_build.get(session_id)
         if build is None or not build.ok or build.wire is None:
             return {"error": "no cohort built yet; call build_query first"}
         if self._analyzer is None:
             return {"error": "cohort analysis is not available (no Guppy client configured)"}
 
-        summary = self._analyzer.summarize(build.wire, label="current cohort")
+        # Passing the dimensions the user asked for lets the analyzer's own
+        # allowlist answer "not available" for a nested field like tumor_site,
+        # instead of the model quietly summarising something else.
+        summary = self._analyzer.summarize(
+            build.wire, label="current cohort", fields=fields
+        )
         if summary.errors:
             return {"error": "; ".join(summary.errors)}
         out: Dict[str, Any] = {"text": format_summary(summary)}
         if summary.warnings:
             out["warnings"] = list(summary.warnings)
+            # A dropped field is usually a real schema field the analyzer cannot
+            # break down by (tumor_site lives on a nested table), not a typo.
+            # Naming what it does cover keeps the model from calling it invalid.
+            out["supported_fields"] = list(DEFAULT_SUMMARY_FIELDS)
         return out
 
     def _compare(self, session_id: str, comparison_query: str) -> dict:
@@ -549,6 +658,6 @@ class CohortAgent:
 
     def _get_client(self):
         if self._client is None:
-            from openai import OpenAI
-            self._client = OpenAI()
+            from services.openai_client import build_openai_client
+            self._client = build_openai_client()
         return self._client

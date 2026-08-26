@@ -143,16 +143,16 @@ class CandidateRetriever:
 
     def _get_client(self):
         if self._client is None:
+            from services.openai_client import build_openai_client
+
             try:
-                from openai import OpenAI  # type: ignore
+                self._client = build_openai_client()
             except ImportError as e:
                 raise ImportError(
                     "CandidateRetriever requires the `openai` package when "
                     "embed_fn is not provided. Install it with `pip install openai` "
                     "or pass an embed_fn for offline/test use."
                 ) from e
-
-            self._client = OpenAI()
         return self._client
 
     def _cache_file(self) -> Optional[Path]:

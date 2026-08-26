@@ -1,11 +1,24 @@
 import asyncio
-import asyncpg
 import os
+
+import pytest
 from dotenv import load_dotenv
 
 load_dotenv()
 
+try:
+    import asyncpg
+except ImportError as e:
+    pytest.skip(f"asyncpg is unavailable ({e})", allow_module_level=True)
+if not os.getenv("DATABASE_URL"):
+    pytest.skip("DATABASE_URL is not set; no database to connect to",
+                allow_module_level=True)
+
+pytestmark = pytest.mark.asyncio
+
+
 async def test_connection():
+    conn = None
     try:
         # Test connection
         conn = await asyncpg.connect(os.getenv("DATABASE_URL"))
@@ -40,10 +53,12 @@ async def test_connection():
         for col in columns:
             print(f"  - {col['column_name']}: {col['data_type']} (nullable: {col['is_nullable']})")
         
-        await conn.close()
-        
     except Exception as e:
         print(f"❌ Error: {e}")
+        raise
+    finally:
+        if conn is not None and not conn.is_closed():
+            await conn.close()
 
 if __name__ == "__main__":
     asyncio.run(test_connection())
