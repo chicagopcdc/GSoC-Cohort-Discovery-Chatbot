@@ -18,6 +18,7 @@ if str(_SERVICES.parent) not in sys.path:
     sys.path.insert(0, str(_SERVICES.parent))
 
 from services.agent import CohortAgent
+from services.guppy_client import GuppyClient
 
 
 # --- canned assistant messages ---------------------------------------------
@@ -789,3 +790,52 @@ class TestSummarizeReportsWhatItCannotBreakDownBy:
         res = agent.chat("s1", "males, by tumor site")
 
         assert any("tumor_site" in w for w in res.steps[-1].result["warnings"])
+
+
+class TestSuppressedCount:
+    """Guppy answers -1 when a cohort is too small to disclose. GuppyClient
+    parses that as total_count=None with total_masked=True, so these tests use
+    the real client to keep both sides of that contract honest."""
+
+    @staticmethod
+    def agent(*turns, chat_fn=None):
+        payload = {"data": {"_aggregation": {"subject": {"_totalCount": -1}}}}
+        guppy = GuppyClient("https://guppy.invalid", transport=lambda *a, **k: payload)
+        return CohortAgent(
+            FakeSessionManager(*turns), guppy_client=guppy, chat_fn=chat_fn,
+        )
+
+    def test_direct_count_question_explains_the_suppression(self):
+        chat = ScriptedChat(
+            tool_call("c1", "build_query", {"query": "males"}),
+            text_reply("Built."),
+        )
+        agent = self.agent(("new", build_obj()), chat_fn=chat)
+        agent.chat("s1", "males")
+
+        res = agent.chat("s1", "How many subjects are in the current cohort?")
+
+        assert "fewer than 5" in res.reply
+        assert "-1" not in res.reply
+        assert res.steps[0].result["total_count"] == -1
+
+    def test_count_tool_tells_the_model_the_count_was_withheld(self):
+        chat = ScriptedChat(
+            tool_call("c1", "build_query", {"query": "males"}),
+            tool_call("c2", "count_cohort", {}),
+            text_reply("Too small to report."),
+        )
+        res = self.agent(("new", build_obj()), chat_fn=chat).chat("s1", "count males")
+
+        assert res.steps[1].result["total_count"] == -1
+        assert "fewer than 5" in res.steps[1].result["count_note"]
+
+    def test_modify_turn_carries_the_suppression_note(self):
+        chat = ScriptedChat(
+            tool_call("c1", "build_query", {"query": "also relapse"}),
+            text_reply("Updated."),
+        )
+        res = self.agent(("modify", build_obj()), chat_fn=chat).chat("s1", "also relapse")
+
+        assert res.steps[0].result["total_count"] == -1
+        assert "fewer than 5" in res.steps[0].result["count_note"]

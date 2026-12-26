@@ -26,7 +26,7 @@ from services.cohort_analyzer import (
     format_comparison,
     format_summary,
 )
-from services.guppy_client import DEFAULT_PCDC_GUPPY_ENDPOINT
+from services.guppy_client import DEFAULT_PCDC_GUPPY_ENDPOINT, MASKED_COUNT
 from services.schema_explorer import SchemaExplorer, QUERY_TYPES
 from services.session_manager import SessionManager
 
@@ -37,6 +37,13 @@ DEFAULT_AGENT_MODEL = "gpt-4o-mini"
 # so it is wired by default. Pass guppy_endpoint=None to build an agent that
 # cannot run queries at all.
 _DEFAULT_GUPPY_ENDPOINT = DEFAULT_PCDC_GUPPY_ENDPOINT
+
+# Said to the user and to the model whenever Guppy withholds a count, so a
+# suppressed cohort is never presented as empty, as an error, or as "-1".
+_SUPPRESSED_COUNT_NOTE = (
+    "The cohort has fewer than 5 subjects, so the exact count is withheld by the "
+    "privacy rule. This is not zero and not an error."
+)
 
 # (messages, tools) -> the assistant message as a dict (role/content/tool_calls).
 ChatFn = Callable[[List[dict], List[dict]], dict]
@@ -326,7 +333,8 @@ class CohortAgent:
             step = AgentStep(tool="count_cohort", arguments={}, result=result)
             if "total_count" in result:
                 return AgentResult(
-                    reply=f"The current cohort contains {result['total_count']:,} subjects.",
+                    reply=result.get("count_note")
+                    or f"The current cohort contains {result['total_count']:,} subjects.",
                     session_id=session_id,
                     steps=[step],
                 )
@@ -541,10 +549,10 @@ class CohortAgent:
         # even when the model does not make a separate count request.
         if build.ok and turn.mode == "modify":
             counted = self._count(session_id)
-            if "total_count" in counted:
-                result["total_count"] = counted["total_count"]
-            elif "error" in counted:
+            if "error" in counted:
                 result["count_error"] = counted["error"]
+            else:
+                result.update(counted)
         return result
 
     def _count(self, session_id: str) -> dict:
@@ -556,6 +564,10 @@ class CohortAgent:
         res = self._guppy.execute(build.graphql, data_type=build.data_type)
         if not res.ok:
             return {"error": "; ".join(res.errors) or "execution failed"}
+        if getattr(res, "total_masked", False):
+            # The client parses the sentinel away; restore it, since API clients
+            # recognise a withheld count by -1.
+            return {"total_count": MASKED_COUNT, "count_note": _SUPPRESSED_COUNT_NOTE}
         # Count only: histograms stay out of the tool result (and the prompt),
         # matching the module scope and the count_cohort tool description.
         return {"total_count": res.total_count}
