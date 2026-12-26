@@ -1,0 +1,18 @@
+# Allowlist: only what the images need is sent to the build.
+*
+!backend_requirements.txt
+!frontend_requirements.txt
+!schema
+!assets/queries.js
+!src/backend
+!src/frontend
+
+# Never ship secrets or local state, even from allowed directories.
+**/credentials.json
+**/.env
+**/*.env
+**/__pycache__
+**/.pytest_cache
+**/chat_history
+**/.files
+**/*.db

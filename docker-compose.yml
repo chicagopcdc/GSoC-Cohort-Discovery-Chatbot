@@ -1,0 +1,33 @@
+# Values come from .env in this directory or from the shell. Nothing secret is
+# baked into the images. Ports are published on localhost only, because the API
+# has no authentication and the UI ships with demo logins.
+services:
+  backend:
+    build:
+      context: .
+      target: backend
+    environment:
+      OPENAI_API_KEY: ${OPENAI_API_KEY:?set OPENAI_API_KEY in .env}
+      GUPPY_ENDPOINT: ${GUPPY_ENDPOINT:-https://portal.pedscommons.org/guppy/graphql/}
+      AGENT_CHAT_MODEL: ${AGENT_CHAT_MODEL:-gpt-4o-mini}
+    ports:
+      - "127.0.0.1:8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/openapi.json', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  frontend:
+    build:
+      context: .
+      target: frontend
+    environment:
+      CHAINLIT_AUTH_SECRET: ${CHAINLIT_AUTH_SECRET:?set CHAINLIT_AUTH_SECRET in .env}
+      BACKEND_URL: http://backend:8000
+      BACKEND_TIMEOUT: ${BACKEND_TIMEOUT:-120}
+    ports:
+      - "127.0.0.1:8082:8082"
+    depends_on:
+      backend:
+        condition: service_healthy

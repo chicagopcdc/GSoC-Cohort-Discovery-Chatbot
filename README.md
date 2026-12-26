@@ -459,6 +459,22 @@ The LLM helps interpret the request, but it does not generate returned counts, b
 
 ## Quick Start
 
+### Docker
+
+Requires Docker with Compose. Create the `.env` file described in [Minimal Configuration](#2-minimal-configuration), then run from the repository root:
+
+```bash
+docker compose up --build
+```
+
+Open `http://127.0.0.1:8082` for the UI and `http://127.0.0.1:8000/docs` for the API. Both ports are published on localhost only. After changing code or `.env`, run the same command again; stop with `docker compose down`.
+
+The backend image leaves out Gen3 support, which public aggregate counts do not need. The legacy `/query` route requires it.
+
+To run without Docker, follow the steps below.
+
+### Manual Setup
+
 Dependency installation commands are run from the repository root. Backend startup runs from `src/backend`, and frontend startup runs from `src/frontend`.
 
 ### 1. Backend Environment
