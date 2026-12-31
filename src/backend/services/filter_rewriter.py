@@ -140,7 +140,8 @@ def propagate_disease_phase(wire: dict, nq: NormalizedQuery, schema: SchemaIndex
     values = {
         term.value
         for term in nq.terms
-        if any(place.field == "disease_phase" for place in term.placements)
+        if not term.negated
+        and any(place.field == "disease_phase" for place in term.placements)
     }
     if len(values) != 1:
         return wire
