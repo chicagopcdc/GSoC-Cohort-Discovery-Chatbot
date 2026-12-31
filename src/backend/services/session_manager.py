@@ -17,6 +17,7 @@ filters.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Sequence, Tuple, Union
@@ -34,6 +35,20 @@ _DEFAULT_MODIFY_CUES: Tuple[str, ...] = (
     "remove", "drop", "without", "exclude", "delete", "take out",
     "narrow", "broaden", "restrict", "expand",
 )
+
+# A cue matches as a word of its own or with a common ending ("adding", "dropped",
+# "narrower"), never as the start of an unrelated word ("additional", "address").
+_CUE_ENDING = r"(?:e?s|d|p?ed|p?ing|er)?(?!\w)"
+
+
+def _compile_cues(cues: Sequence[str]) -> Optional[re.Pattern]:
+    if not cues:
+        return None
+    # A cue written with a trailing space ("set ") only matches that exact word.
+    patterns = [
+        re.escape(cue) + ("" if cue.endswith(" ") else _CUE_ENDING) for cue in cues
+    ]
+    return re.compile(r"(?:^|\s)(?:" + "|".join(patterns) + ")")
 
 
 @dataclass
@@ -54,6 +69,7 @@ class SessionManager:
         self.qb = query_builder
         self.store = store or SessionStore()
         self._cues = tuple(modify_cues) if modify_cues is not None else _DEFAULT_MODIFY_CUES
+        self._cue_pattern = _compile_cues(self._cues)
 
     @classmethod
     def from_files(
@@ -95,9 +111,9 @@ class SessionManager:
 
     def looks_like_modification(self, text: str) -> bool:
         t = text.strip().lower()
-        if not t:
+        if not t or self._cue_pattern is None:
             return False
-        return any(t.startswith(cue) or f" {cue}" in t for cue in self._cues)
+        return self._cue_pattern.search(t) is not None
 
     # Compatibility for callers/tests that used the original private helper.
     def _looks_like_modification(self, text: str) -> bool:

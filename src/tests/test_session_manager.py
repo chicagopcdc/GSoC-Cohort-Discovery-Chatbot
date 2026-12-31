@@ -157,6 +157,27 @@ class TestCueDetection:
         assert not mgr._looks_like_modification("find INRG patients")
         assert not mgr._looks_like_modification("")
 
+    @pytest.mark.parametrize("text", [
+        "adding males",
+        "added males",
+        "dropping the age filter",
+        "excluded relapse",
+        "narrower age range",
+        "now set sex to male",
+    ])
+    def test_cue_with_a_common_ending_still_matches(self, text):
+        mgr = SessionManager(FakeQueryBuilder([_ok_build({"IN": {"x": ["1"]}})]))
+        assert mgr.looks_like_modification(text)
+
+    @pytest.mark.parametrize("text", [
+        "find NODAL patients with additional lesions",
+        "find INRG patients with a known address",
+        "find subjects by dropout reason",
+    ])
+    def test_cue_inside_a_longer_word_is_not_a_modification(self, text):
+        mgr = SessionManager(FakeQueryBuilder([_ok_build({"IN": {"x": ["1"]}})]))
+        assert not mgr.looks_like_modification(text)
+
 
 class TestTurnResult:
     def test_turn_result_carries_build_and_mode(self):
